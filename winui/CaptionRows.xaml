@@ -1,0 +1,19 @@
+<ResourceDictionary
+    x:Class="RustyPreview.CaptionRows"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:RustyPreview">
+    <DataTemplate x:Key="CaptionEntry" x:DataType="local:CaptionRow">
+        <Grid ColumnDefinitions="Auto,*" ColumnSpacing="12" Padding="0,2"
+              AutomationProperties.Name="{x:Bind Description}">
+            <StackPanel Spacing="2" VerticalAlignment="Center">
+                <TextBlock Text="{x:Bind StartTime}" TextAlignment="Right" FontSize="12"
+                           Typography.NumeralAlignment="Tabular" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+                <TextBlock Text="{x:Bind EndTime}" TextAlignment="Right" Style="{StaticResource Caption}"
+                           Typography.NumeralAlignment="Tabular" />
+            </StackPanel>
+            <TextBlock Grid.Column="1" Text="{x:Bind Text}" TextWrapping="Wrap" MaxLines="2"
+                       TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Foreground="{ThemeResource InkBrush}" />
+        </Grid>
+    </DataTemplate>
+</ResourceDictionary>

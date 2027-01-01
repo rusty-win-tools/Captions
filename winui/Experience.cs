@@ -24,9 +24,13 @@ public sealed partial class MainWindow
     private readonly DispatcherTimer _captureTimer = new() { Interval = TimeSpan.FromMilliseconds(160) };
     private readonly List<Cue> _cues = [];
     private readonly TextBlock _status = Label("Input off");
-    private readonly TextBlock _elapsed = Caption("Opening local settings…");
-    private readonly TextBlock _signal = Caption("");
-    private readonly TextBlock _currentInput = Caption("");
+    private readonly TextBlock _inputInfo = RustyUi.Cell("Opening local settings…", muted: true);
+    private readonly TextBlock _signal = Note("");
+    private readonly TextBlock _interimHint = Note("Italic text is provisional.");
+    private readonly TextBlock _elapsed = RustyUi.Cell("", numeric: true);
+    private readonly TextBlock _completedCount = RustyUi.Cell("", numeric: true);
+    private readonly TextBlock _queuedCount = RustyUi.Cell("", numeric: true);
+    private readonly TextBlock _skippedCount = RustyUi.Cell("", numeric: true);
     private readonly ProgressBar _meter = new() { Maximum = 80 };
     private readonly StackPanel _listening = new() { Spacing = 5, Visibility = Visibility.Collapsed };
     private readonly ContentControl _devicesPanel = Host();
@@ -38,7 +42,7 @@ public sealed partial class MainWindow
     private readonly ComboBox _kind = Choice("Audio source", "Microphone", "System output");
     private readonly ComboBox _device = Choice("Active audio device");
     private readonly TextBlock _deviceHint = Note("");
-    private readonly TextBlock _engineName = Caption("No Windows speech language selected");
+    private readonly TextBlock _engineName = Note("No Windows speech language selected");
     private readonly ComboBox _engine = Choice("Recognition engine", "Windows speech", "whisper.cpp");
     private readonly ComboBox _windowsLanguage = Choice("Installed desktop recognizer");
     private readonly ComboBox _spoken = Choice("Spoken language");
@@ -82,17 +86,11 @@ public sealed partial class MainWindow
         return panel;
     }
 
-    private static StackPanel Toolbar(params UIElement[] items)
-    {
-        var bar = Column(items);
-        bar.Orientation = Orientation.Horizontal;
-        return bar;
-    }
-
     private static ComboBox Choice(string name, params string[] values)
     {
-        var field = new ComboBox { PlaceholderText = name, HorizontalAlignment = HorizontalAlignment.Stretch };
+        var field = new ComboBox { Header = name, HorizontalAlignment = HorizontalAlignment.Stretch };
         AutomationProperties.SetName(field, name);
+        field.SelectionChanged += (_, _) => ToolTipService.SetToolTip(field, field.SelectedItem);
         if (values.Length != 0)
         {
             field.ItemsSource = values;
@@ -118,12 +116,19 @@ public sealed partial class MainWindow
     {
         _stopInput = ActionButton("Stop", () => PollAsync("stop"), true);
         _cancelInput = ActionButton("Cancel pending", CancelPendingAsync);
+        ToolTipService.SetToolTip(_stopInput, "Close input and process queued speech (Ctrl+Space)");
+        ToolTipService.SetToolTip(_cancelInput, "Discard unfinished blocks, keeping completed captions");
         _stopInput.Visibility = _cancelInput.Visibility = Visibility.Collapsed;
         AutomationProperties.SetName(_meter, "Audio peak level");
-        _listening.Children.Add(_currentInput);
+        var readings = RustyUi.Pair(
+            RustyUi.Cells((Row(Caption("Time"), new Grid(), _elapsed), 1.1),
+                (Row(Caption("Captions"), new Grid(), _completedCount), 1)),
+            RustyUi.Cells((Row(Caption("Pending"), new Grid(), _queuedCount), .92),
+                (Row(Caption("No words"), new Grid(), _skippedCount), 1)), 492, 1.1);
+        _signal.VerticalAlignment = VerticalAlignment.Center;
         _listening.Children.Add(_meter);
-        _listening.Children.Add(_signal);
-        var strip = Card(Column(Row(_status, _elapsed, Toolbar(_stopInput, _cancelInput)), _listening));
+        _listening.Children.Add(RustyUi.Pair(_signal, readings, 810, .62));
+        var strip = RustyUi.Inset(Column(Row(_status, _inputInfo, RustyUi.Toolbar(_stopInput, _cancelInput)), _listening));
         int next = 0;
         void Page(string name, string glyph, FrameworkElement content, UIElement? actions = null)
         {
@@ -131,7 +136,7 @@ public sealed partial class MainWindow
             var page = new Grid { RowSpacing = 12 };
             page.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             page.RowDefinitions.Add(new RowDefinition());
-            var scroll = new ScrollViewer { Content = content };
+            var scroll = content as ScrollViewer ?? new ScrollViewer { Content = content };
             Grid.SetRow(scroll, 1);
             page.Children.Add(scroll);
             AddPage(name, glyph, page, async () =>
@@ -151,7 +156,6 @@ public sealed partial class MainWindow
         Page("Appearance", "\uE790", AppearancePage(), FloatButton());
         Page("Help & privacy", "\uE897", CaptionHelp(), GoButton("Back to live", 0));
         _captureTimer.Tick += async (_, _) => await GuardAsync(() => PollAsync("poll"));
-        Root.SizeChanged += (_, _) => ResizeCaptionPanel();
         Root.ActualThemeChanged += (_, _) =>
         {
             if (_float?.Content is FrameworkElement content) content.RequestedTheme = Root.ActualTheme;
@@ -203,15 +207,16 @@ public sealed partial class MainWindow
     {
         bool idle = _ready && !_captionsBusy && !Running && !_interrupted;
         _devicesPanel.IsEnabled = _recognitionPanel.IsEnabled = idle;
+        foreach (var restore in _restorePanels) restore.IsEnabled = idle;
         _clearPanel.IsEnabled = _exportPanel.IsEnabled = idle && _cues.Count > 0;
         _latestPanel.IsEnabled = _cues.Count > 0;
         if (!Running) UpdateStart();
         _devicesPanel.Visibility = ShowIf(!Running);
         _listening.Visibility = ShowIf(Running);
+        _interimHint.Visibility = ShowIf(Running && _engine.SelectedIndex == 0);
         if (_stopInput != null) _stopInput.Visibility = ShowIf(_live is { Stopping: false });
         if (_cancelInput != null) _cancelInput.Visibility = ShowIf(_live is { Stopping: true, Cancelled: false });
         UpdateFloatingStatus();
-        ResizeCaptionPanel();
     }
 
     private async Task InitializeCaptionsAsync()
@@ -229,12 +234,12 @@ public sealed partial class MainWindow
             _spoken.SelectedIndex = 0;
             _ready = true;
             ApplySettings(setup.Preferences);
-            _elapsed.Text = "Choose a device and language. Nothing starts automatically.";
+            _inputInfo.Text = "Choose a device and language. Nothing starts automatically.";
             if (setup.Warning != null) Notify(setup.Warning, InfoBarSeverity.Warning);
         }
         catch
         {
-            _elapsed.Text = "Could not load settings. Switch pages to retry.";
+            _inputInfo.Text = "Could not load settings. Switch pages to retry.";
             throw;
         }
         finally
@@ -273,18 +278,29 @@ public sealed partial class MainWindow
         _kind.SelectionChanged += (_, _) => RefreshSourceChoices(null);
         _device.SelectionChanged += (_, _) =>
         {
-            ToolTipService.SetToolTip(_device, SelectedDevice?.Id);
+            ToolTipService.SetToolTip(_device, SelectedDevice is { } device ? $"{device.Label}\n{device.Id}" : null);
             UpdateStart();
         };
-        _device.PlaceholderText = "Select a specific device";
         _startPanel.Content = IdleButton("Start listening", StartListeningAsync, true);
         _latestPanel.Content = ActionButton("Copy latest", CopyLatestAsync);
-        _devicesPanel.Content = Card(Column(Heading("Choose what to caption"),
-            Row(_kind, _device, IdleButton("Refresh devices", () => RefreshSourcesAsync(true))), _deviceHint,
-            Row(GoButton("Speech settings", 1), _engineName, _startPanel)));
+        ToolTipService.SetToolTip(_startPanel, "Review the selected source and start (Ctrl+Space)");
+        ToolTipService.SetToolTip(_latestPanel, "Copy the latest completed phrase (Ctrl+Shift+C)");
+        var source = Card(Column(RustyUi.Pair(_kind, _device, 380, .58),
+            IdleButton("Refresh devices", () => RefreshSourcesAsync(true)), _deviceHint));
+        var speech = Card(Column(Heading("Speech recognition"), _engineName,
+            RustyUi.Toolbar(_startPanel, GoButton("Speech settings", 1)),
+            Note("Ctrl+Space starts from Live or stops input from any page.")));
+        _devicesPanel.Content = RustyUi.Pair(source, speech, 705, 1.33);
         RefreshSourceChoices(null);
-        return Column(_devicesPanel, Toolbar(Heading("Caption view"), _latestPanel,
-            GoButton("History", 2), GoButton("Appearance", 3)), _liveView.Panel);
+        _interimHint.Margin = new Thickness(4, 8, 0, 0);
+        var tools = Column(_devicesPanel, RustyUi.Toolbar(_latestPanel, GoButton("History", 2),
+            GoButton("Appearance", 3), _interimHint));
+        var content = Column(tools, _liveView.Panel);
+        var scroll = new ScrollViewer { Content = content };
+        void ResizeView() => _liveView.Panel.Height = Math.Max(156, scroll.ActualHeight - tools.ActualHeight - content.Spacing);
+        tools.SizeChanged += (_, _) => ResizeView();
+        scroll.SizeChanged += (_, _) => ResizeView();
+        return scroll;
     }
 
     private void UpdateStart()
@@ -294,7 +310,8 @@ public sealed partial class MainWindow
             ? _executable != null && _model != null && _spoken.SelectedIndex >= 0
             : _windowsLanguage.SelectedIndex >= 0;
         _startPanel.IsEnabled = configured && SelectedDevice != null;
-        _engineName.Text = whisper && !configured ? "Choose a trusted CLI and model in Speech" : EngineName;
+        _engineName.Text = !whisper ? EngineName : configured
+            ? $"{EngineName} · {_spoken.SelectedItem}" : "Choose a trusted CLI, model and language in Speech.";
         ToolTipService.SetToolTip(_engineName, _engineName.Text);
     }
 
@@ -304,7 +321,10 @@ public sealed partial class MainWindow
         _choices = _devices?.Where(d => d.Output == output).ToArray() ?? [];
         _device.ItemsSource = _choices.Select(d => d.Label).ToArray();
         _device.SelectedIndex = Array.FindIndex(_choices, d => d.Id == selected);
-        _deviceHint.Text = (_devices == null ? "Refresh to list active devices and speech languages. "
+        _device.IsEnabled = _choices.Length != 0;
+        _device.PlaceholderText = _devices == null ? "Refresh devices first"
+            : _choices.Length == 0 ? "No devices found" : "Choose a device";
+        _deviceHint.Text = (_devices == null ? "Refresh to list devices and speech languages. "
             : _choices.Length == 0 ? "No active device of this type. Reconnect and refresh. " : "")
             + (output ? "Loopback includes all audio on this output, including calls and alerts. Obtain permission first."
                       : "People near the selected microphone may be heard. Obtain permission before listening.");
@@ -327,6 +347,7 @@ public sealed partial class MainWindow
                 RefreshSourceChoices(previous);
             }
             _windowsLanguage.ItemsSource = sources.Languages;
+            _windowsLanguage.PlaceholderText = sources.Languages.Length == 0 ? "No recognizers found" : "Choose a language";
             _windowsLanguage.SelectedIndex = sources.Languages.Length == 0
                 ? -1 : Math.Max(0, Array.FindIndex(sources.Languages, label => label == language));
             _languageHint.Text = sources.Languages.Length == 0
@@ -342,6 +363,7 @@ public sealed partial class MainWindow
                 RefreshSourceChoices(null);
             }
             _windowsLanguage.ItemsSource = null;
+            _windowsLanguage.PlaceholderText = "Refresh languages to retry";
             _languageHint.Text = "Could not list installed Microsoft desktop recognizers. Refresh languages to retry.";
             throw;
         }
@@ -364,19 +386,21 @@ public sealed partial class MainWindow
 
     private FrameworkElement SpeechPage()
     {
-        var windows = Column(_windowsLanguage, _languageHint);
-        var refresh = IdleButton("Refresh languages", () => RefreshSourcesAsync(false));
+        _windowsLanguage.PlaceholderText = "Refresh languages first";
+        _cliPath.IsTextSelectionEnabled = _modelPath.IsTextSelectionEnabled = true;
+        var windows = Column(_windowsLanguage, IdleButton("Refresh languages", () => RefreshSourcesAsync(false)), _languageHint);
         var chooseCli = IdleButton("Choose CLI", () => ChooseSpeechFileAsync(true));
         var chooseModel = IdleButton("Choose model", () => ChooseSpeechFileAsync(false));
         var cli = Column(
             Note("Select only a trusted local whisper.cpp installation. It runs with your privileges and receives a temporary WAV for each block. Paths are not saved."),
-            chooseCli, _cliPath, chooseModel, _modelPath, _spoken, _translate,
+            RustyUi.Inset(Column(chooseCli, _cliPath)), RustyUi.Inset(Column(chooseModel, _modelPath)),
+            _spoken, _translate,
             Note("Use a multilingual, non-turbo model for English translation. The program must support JSON output (-oj)."));
         void UpdateEngine()
         {
             bool useCli = _engine.SelectedIndex == 1;
             cli.Visibility = ShowIf(useCli);
-            windows.Visibility = refresh.Visibility = ShowIf(!useCli);
+            windows.Visibility = ShowIf(!useCli);
             UpdateStart();
         }
         _engine.SelectionChanged += (_, _) => UpdateEngine();
@@ -385,14 +409,15 @@ public sealed partial class MainWindow
         _translate.Checked += (_, _) => UpdateEngine();
         _translate.Unchecked += (_, _) => UpdateEngine();
         UpdateEngine();
-        _recognitionPanel.Content = Column(
-            Card(Column(Heading("Recognition & translation"),
-                Row(Label("Engine"), _engine, refresh), windows, cli)),
-            Card(Column(Heading("Speech detection"), Adjust("Speech threshold", _threshold, "dBFS"),
-                Adjust("Pause to finish", _pause, "ms"), Adjust("Maximum block", _block, "s"),
-                Note("Lower the threshold for quiet voices. Shorter blocks reduce delay but may cut words. Each whisper.cpp block starts a new process."),
-                SettingsButtons())));
-        return Column(Note("Stop listening to change the device, language or detection settings."), _recognitionPanel);
+        var recognition = Card(Column(_engine, windows, cli));
+        recognition.VerticalAlignment = VerticalAlignment.Top;
+        var detection = Card(Column(Heading("Speech detection"), Adjust("Speech threshold", _threshold, "dBFS"),
+            Adjust("Pause to finish", _pause, "ms"), Adjust("Maximum block", _block, "s"),
+            Note("Lower the threshold for quiet voices. Shorter blocks reduce delay but may cut words. Each whisper.cpp block starts a new process."),
+            SettingsButtons()));
+        detection.VerticalAlignment = VerticalAlignment.Top;
+        _recognitionPanel.Content = RustyUi.Pair(recognition, detection, 695, 1.12);
+        return Column(_recognitionPanel, Note("Stop listening before changing the device, language or detection settings."));
     }
 
     private async Task StartListeningAsync()
@@ -407,7 +432,7 @@ public sealed partial class MainWindow
             if (_executable == null || _model == null || _spoken.SelectedIndex < 0)
                 throw new InvalidOperationException("Choose a trusted program, model and language in Speech.");
             if (!await ConfirmCaptionAsync("Allow this local program for this session?",
-                $"{_executable.Path} · {_executable.Bytes:N0} bytes\n{_model.Path} · {_model.Bytes:N0} bytes\n{_spoken.SelectedItem} · {EngineName}\n\nThis program runs with your privileges and receives temporary WAV blocks in the preview’s data folder. A crash may leave files behind. Use only software you trust.", "Allow program")) return;
+                $"{_executable.Path} · {_executable.Bytes:N0} bytes\n{_model.Path} · {_model.Bytes:N0} bytes\n{_spoken.SelectedItem} · {EngineName}\n\nThis program runs with your privileges and receives temporary WAV blocks in the Captions data folder. A crash may leave files behind. Use only software you trust.", "Allow program")) return;
         }
         string kind = selected.Output ? "System output" : "Microphone";
         string detail = selected.Output ? "Loopback hears every sound sent to this output, including alerts and calls."
@@ -458,7 +483,8 @@ public sealed partial class MainWindow
 
     private void ApplyReading(Reading state)
     {
-        bool refresh = state.First != _first || _live?.Interim != state.Live?.Interim || state.Added?.Length > 0;
+        bool refresh = state.First != _first || _live?.Interim != state.Live?.Interim || state.Added?.Length > 0
+            || _live?.Stopping != state.Live?.Stopping;
         _live = state.Live;
         _interrupted = state.Interrupted;
         if (!_interrupted)
@@ -469,14 +495,16 @@ public sealed partial class MainWindow
             if (state.Added is { Length: > 0 } batch) AddCues(batch);
         }
         _status.Text = _live?.Status ?? "Input off";
-        _elapsed.Text = $"{Clock(_duration)} · {_cues.Count:N0} captions";
         if (_live is { } live)
         {
             double db = 20 * Math.Log10(Math.Max(live.Level, 0.0001));
             _meter.Value = Math.Clamp(db + 80, 0, 80);
             _meter.ShowPaused = db > -1 && !live.Closed;
-            _currentInput.Text = _inputLabel;
-            _elapsed.Text += $" · {live.Queued} pending · {live.Skipped} without words";
+            _inputInfo.Text = _inputLabel;
+            _elapsed.Text = Clock(_duration);
+            _completedCount.Text = $"{_cues.Count:N0}";
+            _queuedCount.Text = $"{live.Queued:N0}";
+            _skippedCount.Text = $"{live.Skipped:N0}";
             _signal.Text = (live.Closed ? "Input closed" : live.Level == 0 ? "No signal · check input" : $"Peak {db:F0} dBFS")
                 + $" · Threshold {_threshold.Value:F0} dBFS" + (live.Gaps > 0 ? $" · {live.Gaps} audio gaps" : "");
             Title = $"{live.Status} · Rusty Captions";
@@ -486,7 +514,8 @@ public sealed partial class MainWindow
         {
             _pendingCommand = null;
             _captureTimer.Stop();
-            Title = "Rusty Captions Preview";
+            Title = "Rusty Captions";
+            ShowSessionSummary();
             if (_interrupted) Notify("The engine closed. Input is off. Copy received text before reopening.", InfoBarSeverity.Error);
             else if (state.Error != null) Notify(state.Error, InfoBarSeverity.Error);
             else if (state.Notice != null) Notify(state.Notice);
@@ -495,16 +524,37 @@ public sealed partial class MainWindow
         if (refresh) RenderCaptions();
     }
 
-    private static FrameworkElement CaptionHelp() => Column(
-        Card(Column(Heading("Listen with permission"),
+    private void ShowSessionSummary() =>
+        _inputInfo.Text = $"{Clock(_duration)} · {_cues.Count:N0} captions" + (_unexported ? " · Not exported" : "");
+
+    private static FrameworkElement CaptionHelp()
+    {
+        static Grid Shortcut(string keys, string action)
+        {
+            var label = Note(action);
+            label.VerticalAlignment = VerticalAlignment.Center;
+            return RustyUi.Cells((RustyUi.Badge(keys), .85), (label, 1.3));
+        }
+        var consent = Card(Column(Heading("Listen with permission"),
             Note("Refresh reads device names and installed languages only. Start locks the chosen endpoint for this session. Loopback hears the entire selected output, not one app. Protected sound may be silent."),
-            Note("Stop closes the device and finishes the queue. Cancel pending discards unfinished blocks, not completed captions. Minimizing or hiding the floating view does not stop input."))),
-        Card(Column(Heading("Where the audio goes"),
+            Note("Stop closes the device and finishes the queue. Cancel pending discards unfinished blocks, not completed captions. Minimizing or hiding the floating view does not stop input.")));
+        var privacy = Card(Column(Heading("Where the audio goes"),
             Note("Windows speech uses finite in-memory audio. The optional local CLI receives temporary WAVs and produces JSON and diagnostics under %LOCALAPPDATA%\\Rusty\\Captions.WinUI. Only run trusted software. A crash may leave working files behind."),
-            Note("There are no automatic transcript saves or downloads. Copy and export only when appropriate. Check automated wording before relying on it."))),
-        Card(Column(Heading("Limits & troubleshooting"),
+            Note("There are no automatic transcript saves or downloads. Copy and export only when appropriate. Check automated wording before relying on it.")));
+        var troubleshooting = Card(Column(Heading("Limits & troubleshooting"),
             Note("Sessions stop after 12 hours or at 20,000 phrases. Export and clear between unrelated recordings. The clock excludes gaps between sessions."),
-            Note("No words? Check the selected source, microphone permissions and language. Lower the threshold for quiet voices. If the queue fills, choose longer blocks or a smaller model."))),
-        Card(Column(Heading("App shortcuts"),
-            Note("Ctrl+Space · Start from Live or stop input\nCtrl+L · Toggle floating captions\nEsc in the floating view · Hide without stopping input\nCtrl+Shift+C · Copy latest phrase\nCtrl+F · Search History\nCtrl+E · Export all when stopped\nCtrl+B · Toggle navigation\nF1 · Help & privacy"))));
+            Note("No words? Check the selected source, microphone permissions and language. Lower the threshold for quiet voices. If the queue fills, choose longer blocks or a smaller model.")));
+        var shortcuts = Card(Column(Heading("App shortcuts"),
+            Shortcut("Ctrl+Space", "Start on Live or stop input"),
+            Shortcut("Ctrl+L", "Toggle floating captions"),
+            Shortcut("Esc", "Hide the floating view without stopping input"),
+            Shortcut("Ctrl+Shift+C", "Copy latest phrase"),
+            Shortcut("Ctrl+F", "Search History"),
+            Shortcut("Ctrl+E", "Export all when stopped"),
+            Shortcut("Ctrl+B", "Toggle navigation"),
+            Shortcut("Ctrl+Alt+J", "Worksets and guide"),
+            Shortcut("F1", "Help & privacy")));
+        shortcuts.VerticalAlignment = VerticalAlignment.Top;
+        return RustyUi.Pair(Column(consent, privacy, troubleshooting), shortcuts, 680, 1.16);
+    }
 }

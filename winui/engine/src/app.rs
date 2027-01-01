@@ -316,9 +316,9 @@ impl Engine {
             .read(true)
             .write(true)
             .open(path)
-            .context("Cannot open the Captions preview session lock.")?;
+            .context("Cannot open the Captions session lock.")?;
         file.try_lock()
-            .context("Another Captions preview is open. Use its window or close it first.")?;
+            .context("Another Captions window is open. Use its window or close it first.")?;
         Ok(file)
     }
 
@@ -364,7 +364,7 @@ impl Engine {
     fn save_preferences(&mut self, request: &Value) -> Result<Value> {
         ensure!(
             self.profile.is_some(),
-            "Reopen the Captions preview before saving settings."
+            "Reopen Captions before saving settings."
         );
         self.write_preferences(&crate::data_dir()?.join("display.json"), request)
     }

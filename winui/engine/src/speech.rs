@@ -215,7 +215,7 @@ impl Whisper {
             .context("No result file. Use a whisper.cpp CLI with JSON output (-oj) support.")?;
         let result = phrases(&bytes)?;
         scratch.close().context(
-            "Could not remove the speech working folder. Check the preview data directory.",
+            "Could not remove the speech working folder. Check the Captions data directory.",
         )?;
         Ok(result)
     }
