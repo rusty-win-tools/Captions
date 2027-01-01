@@ -20,6 +20,7 @@ public sealed partial class MainWindow
         {
             TextWrapping = TextWrapping.Wrap, FontStyle = Windows.UI.Text.FontStyle.Italic, Opacity = 0.82
         };
+        private int _theme = -1;
         public Border Panel { get; }
 
         public CaptionView()
@@ -27,20 +28,29 @@ public sealed partial class MainWindow
             AutomationProperties.SetName(_completed, "Completed captions");
             AutomationProperties.SetName(_provisional, "Provisional recognition");
             var lines = Column(_completed, _provisional);
-            var scroll = new ScrollViewer { Content = lines };
+            var scroll = new ScrollViewer
+            {
+                Content = lines, VerticalContentAlignment = VerticalAlignment.Center,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch
+            };
             lines.SizeChanged += (_, _) => scroll.ChangeView(null, scroll.ScrollableHeight, null, true);
             Panel = Card(scroll);
         }
 
-        public void Render(DisplaySettings settings, string text, string interim)
+        public void Render(DisplaySettings settings, string text, string interim, string emptyMessage)
         {
-            _completed.Text = text;
+            bool empty = text.Length == 0 && interim.Length == 0;
+            _completed.Text = empty ? emptyMessage : text;
+            _completed.IsTextSelectionEnabled = !empty;
+            _completed.TextAlignment = empty ? TextAlignment.Center : TextAlignment.Left;
             _provisional.Text = interim;
-            _completed.Visibility = ShowIf(text.Length > 0);
+            _completed.Visibility = ShowIf(empty || text.Length > 0);
             _provisional.Visibility = ShowIf(interim.Length > 0);
             _completed.FontSize = _provisional.FontSize = settings.Size;
             _completed.FontWeight = _provisional.FontWeight = settings.Bold
                 ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal;
+            if (_theme == settings.Theme) return;
+            _theme = settings.Theme;
             if (settings.Theme == 0)
             {
                 Panel.ClearValue(Border.BackgroundProperty);
@@ -68,6 +78,7 @@ public sealed partial class MainWindow
     private readonly CheckBox _pinned = new() { Content = "Float always on top" };
     private readonly ComboBox _colors = Choice("Caption colors", "App theme", "White on black", "Yellow on black", "Black on white");
     private readonly List<Button> _floatButtons = [];
+    private readonly List<ContentControl> _restorePanels = [];
     private readonly List<TextBlock> _settingsNotes = [];
     private Window? _float;
     private CaptionView? _floatingView;
@@ -86,18 +97,16 @@ public sealed partial class MainWindow
         Minimum = min, Maximum = max, Value = value, StepFrequency = step, SmallChange = step, LargeChange = 2 * step
     };
 
-    private static Grid Adjust(string name, Slider field, string unit)
+    private static FrameworkElement Adjust(string name, Slider field, string unit = "")
     {
-        var label = Label(name);
-        label.Width = 164;
         AutomationProperties.SetName(field, name);
-        var reading = Caption("");
-        reading.Width = 85;
-        reading.VerticalAlignment = VerticalAlignment.Center;
-        void Update() => reading.Text = $"{field.Value:F0} {unit}";
+        var reading = RustyUi.Cell("", numeric: true);
+        void Update() => reading.Text = $"{field.Value:F0} {unit}".TrimEnd();
         field.ValueChanged += (_, _) => Update();
         Update();
-        return Row(label, field, reading);
+        var control = Column(RustyUi.Cells((RustyUi.Cell(name), 1.8), (reading, 1)), field);
+        control.Spacing = 0;
+        return control;
     }
 
     private void ApplySettings(DisplaySettings settings)
@@ -125,7 +134,7 @@ public sealed partial class MainWindow
         try
         {
             if (_repairSettings && !await ConfirmCaptionAsync("Replace invalid settings?",
-                "The preview’s display and speech detection settings could not be read. Replace them with the values shown in Appearance and Speech?", "Replace settings")) return;
+                "The saved display and speech detection settings could not be read. Replace them with the values shown in Appearance and Speech?", "Replace settings")) return;
             _savedSettings = await CaptionsAsync<DisplaySettings>(new { op = "saveSettings", preferences = SettingsJson, repair = _repairSettings });
             _repairSettings = false;
             UpdateSettingsNotes();
@@ -142,13 +151,15 @@ public sealed partial class MainWindow
     {
         var note = Note("");
         _settingsNotes.Add(note);
-        var restore = IdleButton("Restore defaults", () =>
+        var restore = Host();
+        _restorePanels.Add(restore);
+        restore.Content = IdleButton("Restore defaults", () =>
         {
             if (_defaultSettings != null) ApplySettings(_defaultSettings);
             Notify("Defaults applied. Save to keep them.");
             return Task.CompletedTask;
         });
-        return Column(Toolbar(ActionButton("Save display & detection", SaveDisplayAsync, true), restore), note);
+        return Column(RustyUi.Toolbar(ActionButton("Save display & detection", SaveDisplayAsync, true), restore), note);
     }
 
     private void UpdateSettingsNotes()
@@ -165,7 +176,6 @@ public sealed partial class MainWindow
 
     private FrameworkElement AppearancePage()
     {
-        _appearanceView.Panel.Height = 194;
         _colors.SelectionChanged += (_, _) => RenderCaptions();
         _textSize.ValueChanged += (_, _) => RenderCaptions();
         _recentCount.ValueChanged += (_, _) => RenderCaptions();
@@ -176,16 +186,18 @@ public sealed partial class MainWindow
             toggle.Checked += (_, _) => RenderCaptions();
             toggle.Unchecked += (_, _) => RenderCaptions();
         }
-        return Column(
-            Card(Column(Heading("Caption style"), _colors, Adjust("Text size", _textSize, "pt"),
-                Adjust("Recent phrases", _recentCount, ""), Toolbar(_bold, _showTimes, _pinned), SettingsButtons(),
-                Note("Changes apply to both caption views. Stop listening before restoring defaults or adjusting detection."))),
-            _appearanceView.Panel,
-            Note("Resize or move the floating window with its native frame. Closing it hides the view without stopping input."));
+        var controls = Card(Column(_colors, Adjust("Text size", _textSize), Adjust("Recent phrases", _recentCount),
+            RustyUi.Toolbar(_bold, _showTimes, _pinned), SettingsButtons(),
+            Note("Changes apply to both caption views. Stop listening before restoring defaults or adjusting detection.")));
+        controls.VerticalAlignment = VerticalAlignment.Top;
+        var preview = Column(Heading("Caption preview"), _appearanceView.Panel,
+            Note("Use the floating window’s frame to move or resize it. Closing it hides the view without stopping input."));
+        const double split = 708;
+        var scroll = new ScrollViewer { Content = RustyUi.Pair(controls, preview, split, .84) };
+        scroll.SizeChanged += (_, args) => _appearanceView.Panel.Height = args.NewSize.Width < split
+            ? Math.Clamp(args.NewSize.Height * .45, 182, 420) : Math.Max(218, args.NewSize.Height - 90);
+        return scroll;
     }
-
-    private void ResizeCaptionPanel() =>
-        _liveView.Panel.Height = Running ? Math.Clamp(Root.ActualHeight - 337, 170, 760) : 218;
 
     private void RenderCaptions()
     {
@@ -196,11 +208,15 @@ public sealed partial class MainWindow
         string text = string.Join("\n", _cues.Skip(start).Select(row =>
             settings.Times ? $"{Clock(row.Start)}   {row.Text}" : row.Text));
         string interim = _live?.Interim ?? "";
-        if (text.Length == 0 && interim.Length == 0)
-            text = Running ? "Waiting for speech…" : "Captions appear here when you start.";
-        _liveView.Render(settings, text, interim);
-        _appearanceView.Render(settings, text, interim);
-        _floatingView?.Render(settings, text, interim);
+        string placeholder = _live switch
+        {
+            { Stopping: true } => "Finishing recognition…",
+            not null => "Waiting for speech…",
+            _ => "Start listening to see captions here."
+        };
+        _liveView.Render(settings, text, interim, placeholder);
+        _appearanceView.Render(settings, text, interim, "This is how your captions will look.");
+        _floatingView?.Render(settings, text, interim, placeholder);
         if (_floatingPin != null && _floatingPin.IsChecked != settings.Pinned) _floatingPin.IsChecked = settings.Pinned;
         UpdatePin();
     }
@@ -235,6 +251,7 @@ public sealed partial class MainWindow
     private Button FloatButton()
     {
         var button = ActionButton("Float captions", ToggleFloatAsync);
+        ToolTipService.SetToolTip(button, "Show or hide the caption window (Ctrl+L)");
         _floatButtons.Add(button);
         return button;
     }
@@ -244,6 +261,7 @@ public sealed partial class MainWindow
         if (_float == null || _floatingStatus == null || _floatingStop == null) return;
         _floatingStatus.Text = _live is { } live
             ? $"{live.Status} · {Clock(_duration)} · {live.Queued} pending" : _status.Text;
+        ToolTipService.SetToolTip(_floatingStatus, _floatingStatus.Text);
         _floatingStop.Visibility = ShowIf(_live is { Cancelled: false });
         _floatingStop.Content = _live is { Stopping: true } ? "Cancel pending" : "Stop";
         _float.Title = $"{_status.Text} · Rusty Captions";
@@ -288,10 +306,13 @@ public sealed partial class MainWindow
         });
         AutomationProperties.SetName(smaller, "Decrease caption size");
         AutomationProperties.SetName(larger, "Increase caption size");
-        var root = new Grid { Padding = new Thickness(10), RowSpacing = 8, RequestedTheme = Root.ActualTheme };
+        ToolTipService.SetToolTip(smaller, "Decrease caption size");
+        ToolTipService.SetToolTip(larger, "Increase caption size");
+        ToolTipService.SetToolTip(pin, "Keep this window above other apps");
+        var root = new Grid { RowSpacing = 8 };
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition());
-        root.Children.Add(Row(_floatingStop, _floatingStatus, Toolbar(smaller, larger, pin)));
+        root.Children.Add(Row(_floatingStop, _floatingStatus, RustyUi.Toolbar(smaller, larger, pin)));
         Grid.SetRow(_floatingView.Panel, 1);
         root.Children.Add(_floatingView.Panel);
         var escape = new KeyboardAccelerator { Key = VirtualKey.Escape };
@@ -310,7 +331,10 @@ public sealed partial class MainWindow
         root.KeyboardAccelerators.Add(hide);
         root.KeyboardAccelerators.Add(copy);
         root.KeyboardAccelerators.Add(stop);
-        window.Content = root;
+        var surface = RustyUi.Inset(root);
+        surface.CornerRadius = new CornerRadius(0);
+        surface.RequestedTheme = Root.ActualTheme;
+        window.Content = surface;
         window.AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "App.ico"));
         double scale = Root.XamlRoot.RasterizationScale;
         window.AppWindow.Resize(new SizeInt32((int)(745 * scale), (int)(250 * scale)));

@@ -8,60 +8,86 @@ namespace RustyPreview;
 
 public sealed partial class MainWindow
 {
-    private readonly List<int> _matches = [];
-    private ObservableCollection<string> _historyLabels = [];
+    private ObservableCollection<CaptionRow> _matches = [];
     private string _historyFilter = "";
-    private readonly TextBox _query = new() { PlaceholderText = "Search completed captions" };
-    private readonly TextBlock _count = Caption("");
-    private readonly ListView _history = new() { Height = 266, SelectionMode = ListViewSelectionMode.Single };
+    private readonly TextBox _query = new() { PlaceholderText = "Search captions (Ctrl+F)" };
+    private readonly TextBlock _count = RustyUi.Cell("", numeric: true, muted: true);
+    private readonly ListView _history = new() { Height = 250, SelectionMode = ListViewSelectionMode.Single };
+    private readonly ContentControl _results = Host();
+    private readonly ContentControl _selection = Host();
+    private readonly Border _emptyHistory = RustyUi.Empty("\uE720", "No completed captions",
+        "Start listening on Live. Final phrases appear here as they arrive.");
+    private readonly Border _emptyMatches = RustyUi.Empty("\uE721", "No matching captions",
+        "Change or clear the search to see other phrases. Export still includes the full history.");
     private readonly ContentControl _copyMatchesPanel = Host();
-    private readonly ContentControl _copyPhrasePanel = Host();
     private readonly CheckBox _followHistory = new() { Content = "Keep latest in view", IsChecked = true };
-    private readonly TextBlock _when = Note("");
+    private readonly TextBlock _startTime = RustyUi.Cell("", numeric: true);
+    private readonly TextBlock _endTime = RustyUi.Cell("", numeric: true);
     private readonly TextBlock _phrase = new() { IsTextSelectionEnabled = true, TextWrapping = TextWrapping.Wrap, FontSize = 17 };
     private readonly CheckBox _timestamps = new() { Content = "Times in TXT & copied matches", IsChecked = true };
-    private readonly ComboBox _exportFormat = Choice("Caption format", "TXT", "SRT", "WebVTT");
-    private readonly TextBox _filename = new() { Text = "Captions", MaxLength = 160 };
+    private readonly ComboBox _exportFormat = Choice("Format", "TXT", "SRT", "WebVTT");
+    private readonly TextBox _filename = new() { Header = "File name", Text = "Captions", MaxLength = 160 };
     private readonly TextBlock _exportName = Note("");
+    private readonly ContentControl _exportAction = Host();
     private string Extension => _exportFormat.SelectedIndex switch { 1 => "srt", 2 => "vtt", _ => "txt" };
-    private Cue? SelectedCue => _history.SelectedIndex >= 0 && _history.SelectedIndex < _matches.Count
-        ? _cues[_matches[_history.SelectedIndex]] : null;
+    private CaptionRow? SelectedCue => _history.SelectedItem as CaptionRow;
+    internal static string PreciseClock(long milliseconds) => $"{Clock(milliseconds)}.{milliseconds % 1000:000}";
 
     private FrameworkElement HistoryPage()
     {
         AutomationProperties.SetName(_query, "Search caption history");
         AutomationProperties.SetName(_history, "Matching phrases");
         AutomationProperties.SetName(_filename, "New caption file name");
-        _history.SelectionChanged += (_, _) => ShowPhrase();
+        _history.ItemTemplate = (DataTemplate)new CaptionRows()["CaptionEntry"];
+        _history.ItemContainerStyle = StyleFor("ResultItem");
+        var phraseView = new ScrollViewer { Content = _phrase, MaxHeight = 138 };
+        _history.SelectionChanged += (_, _) =>
+        {
+            ShowPhrase();
+            phraseView.ChangeView(null, 0, null, true);
+        };
         _followHistory.Checked += (_, _) => FollowHistory();
         _query.TextChanged += (_, _) => RebuildHistory();
         _copyMatchesPanel.Content = ActionButton("Copy matches", CopyMatchesAsync);
-        _copyPhrasePanel.Content = ActionButton("Copy phrase", () => CopyTextAsync(SelectedCue?.Text));
-        var selected = Card(Column(Heading("Selected phrase"), _when,
-            new ScrollViewer { Content = _phrase, Height = 106 }, _copyPhrasePanel));
-        var comparison = new Grid { ColumnSpacing = 14 };
-        comparison.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.25, GridUnitType.Star) });
-        comparison.ColumnDefinitions.Add(new ColumnDefinition());
-        Grid.SetColumn(selected, 1);
-        comparison.Children.Add(_history);
-        comparison.Children.Add(selected);
-        _exportPanel.Content = Row(_exportFormat, _filename, IdleButton("Choose folder & export", ExportAsync, true));
+        var filters = Column(RustyUi.Cells((_query, 2.3), (_count, 1)),
+            RustyUi.Toolbar(_followHistory, _copyMatchesPanel));
+        var results = Card(_history);
+        results.Padding = new Thickness(4);
+        _results.Content = results;
+        var table = Column(filters, _results, _emptyHistory, _emptyMatches);
+        var times = RustyUi.Cells(
+            (Column(RustyUi.Cell("Start", numeric: true, muted: true), _startTime), 1),
+            (Column(RustyUi.Cell("End", numeric: true, muted: true), _endTime), 1));
+        _selection.Content = Card(Column(Heading("Selected phrase"), times, RustyUi.Inset(phraseView),
+            ActionButton("Copy phrase", () => CopyTextAsync(SelectedCue?.Text))));
+        _exportAction.Content = IdleButton("Choose folder & export", ExportAsync, true);
+        ToolTipService.SetToolTip(_exportAction, "Export all completed captions (Ctrl+E)");
+        _exportPanel.Content = Column(RustyUi.Pair(_exportFormat, _filename, 250, .66), _exportAction);
         _filename.TextChanged += (_, _) => UpdateExportName();
         _exportFormat.SelectionChanged += (_, _) => UpdateExportName();
         UpdateExportName();
         RebuildHistory();
-        return Column(Row(_count, _query, _copyMatchesPanel), comparison,
-            Toolbar(_followHistory, Note("Search and copy stay available while listening.")),
-            Card(Column(Heading("Export all captions"), _timestamps, _exportPanel, _exportName,
-                Note("Stop listening to export all completed captions, regardless of search. SRT and WebVTT always include millisecond timing. Existing files are never replaced."))));
+        var export = Card(Column(Heading("Export all captions"), _timestamps, _exportPanel, _exportName,
+            Note("Stop listening to export the full history, regardless of search. SRT and WebVTT always include millisecond timing. Existing files are never replaced.")));
+        const double split = 712;
+        var scroll = new ScrollViewer { Content = RustyUi.Pair(table, Column(_selection, export), split, 1.28) };
+        void SizeHistory()
+        {
+            bool narrow = scroll.ActualWidth < split;
+            double height = scroll.ActualHeight;
+            _history.Height = Math.Max(165, narrow ? height * .5 : height - filters.ActualHeight - 22);
+            phraseView.MaxHeight = Math.Max(90, narrow ? height * .35 : height - 485);
+        }
+        scroll.SizeChanged += (_, _) => SizeHistory();
+        filters.SizeChanged += (_, _) => SizeHistory();
+        return scroll;
     }
 
     private void IndexCue(int index)
     {
         var cue = _cues[index];
         if (!cue.Text.Contains(_historyFilter, StringComparison.OrdinalIgnoreCase)) return;
-        _matches.Add(index);
-        _historyLabels.Add($"{Clock(cue.Start)}   {cue.Text.ReplaceLineEndings(" ")}");
+        _matches.Add(new(index, cue.Start, cue.End, cue.Text));
     }
 
     private void AddCues(Cue[] cues)
@@ -78,20 +104,19 @@ public sealed partial class MainWindow
 
     private void FollowHistory()
     {
-        if (_captionPage == 2 && _followHistory.IsChecked == true && _historyLabels.Count != 0)
-            _history.ScrollIntoView(_historyLabels[^1]);
+        if (_captionPage == 2 && _followHistory.IsChecked == true && _matches.Count != 0)
+            _history.ScrollIntoView(_matches[^1]);
     }
 
     private void RebuildHistory()
     {
-        int previous = SelectedCue == null ? -1 : _matches[_history.SelectedIndex];
+        int previous = SelectedCue?.Index ?? -1;
         _history.SelectedIndex = -1;
         _historyFilter = _query.Text.Trim();
-        _matches.Clear();
-        _historyLabels = [];
+        _matches = [];
         for (int i = 0; i < _cues.Count; i++) IndexCue(i);
-        _history.ItemsSource = _historyLabels;
-        _history.SelectedIndex = _matches.IndexOf(previous);
+        _history.ItemsSource = _matches;
+        if (previous >= 0) _history.SelectedItem = _matches.FirstOrDefault(row => row.Index == previous);
         UpdateHistory();
     }
 
@@ -99,6 +124,9 @@ public sealed partial class MainWindow
     {
         _count.Text = $"{_matches.Count:N0} of {_cues.Count:N0}";
         _copyMatchesPanel.IsEnabled = _matches.Count > 0;
+        _results.Visibility = ShowIf(_matches.Count > 0);
+        _emptyHistory.Visibility = ShowIf(_cues.Count == 0);
+        _emptyMatches.Visibility = ShowIf(_cues.Count > 0 && _matches.Count == 0);
         if (_history.SelectedIndex < 0 && _matches.Count > 0) _history.SelectedIndex = 0;
         ShowPhrase();
     }
@@ -106,12 +134,10 @@ public sealed partial class MainWindow
     private void ShowPhrase()
     {
         var cue = SelectedCue;
-        _copyPhrasePanel.IsEnabled = cue != null;
-        _when.Text = cue == null ? "No selection" :
-            $"{Clock(cue.Start)}.{cue.Start % 1000:000} – {Clock(cue.End)}.{cue.End % 1000:000}";
-        _phrase.Text = cue?.Text ?? (_cues.Count == 0
-            ? "Final phrases will appear here after you start listening."
-            : "No matching phrases. Try a different search.");
+        _selection.Visibility = ShowIf(cue != null);
+        _startTime.Text = cue?.StartTime ?? "";
+        _endTime.Text = cue?.EndTime ?? "";
+        _phrase.Text = cue?.Text ?? "";
     }
 
     private Task CopyLatestAsync() => CopyTextAsync(_cues.LastOrDefault()?.Text);
@@ -133,9 +159,9 @@ public sealed partial class MainWindow
         if (_matches.Count == 0) throw new InvalidOperationException("No matching captions to copy.");
         bool times = _timestamps.IsChecked == true;
         string? text = _interrupted
-            ? string.Concat(_matches.Select(i => (times ? $"[{Clock(_cues[i].Start)}] " : "")
-                + string.Join(" ", _cues[i].Text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)) + "\r\n"))
-            : (await CallAsync(new { op = "copy", indices = _matches.ToArray(), times })).GetString();
+            ? string.Concat(_matches.Select(row => (times ? $"[{Clock(row.Start)}] " : "")
+                + string.Join(" ", row.Text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)) + "\r\n"))
+            : (await CallAsync(new { op = "copy", indices = _matches.Select(row => row.Index).ToArray(), times })).GetString();
         await CopyTextAsync(text);
     }
 
@@ -149,8 +175,12 @@ public sealed partial class MainWindow
         return $"{name}.{Extension}";
     }
 
-    private void UpdateExportName() => _exportName.Text = ExportName() is { } file
-        ? $"New file: {file}" : "Enter a new file name without a folder path.";
+    private void UpdateExportName()
+    {
+        string? file = ExportName();
+        _exportAction.IsEnabled = file != null;
+        _exportName.Text = file != null ? $"New file: {file}" : "Enter a new file name without a folder path.";
+    }
 
     private async Task ExportAsync()
     {
@@ -168,6 +198,7 @@ public sealed partial class MainWindow
                 format, times = _timestamps.IsChecked == true
             });
             _unexported = false;
+            ShowSessionSummary();
             Notify($"Saved all {_cues.Count:N0} captions to {saved.GetProperty("path").GetString()}.", InfoBarSeverity.Success);
         }
         finally { _status.Text = "Input off"; }
